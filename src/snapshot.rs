@@ -1029,8 +1029,24 @@ impl CPRSnapShotMgr {
         self.reset();
     }
 
-    /// Take a CPR snapshot of a Bf-Tree
-    pub fn snapshot(&self, tree: &BfTree, snapshot_file_path: impl AsRef<Path>) {
+    /// Take a CPR snapshot of a Bf-Tree.
+    ///
+    /// `on_cut` runs on the snapshot thread right after the global state moves from PREPARE to
+    /// IN_PROGRESS. That transition is the snapshot's cut: every operation that completed before
+    /// it is in the snapshot, and every operation that starts after it is not. A caller that stops
+    /// its writers before calling this and resumes them from `on_cut` therefore gets a snapshot of
+    /// exactly the state at the pause, while the rest of the snapshot (the sweep and the file
+    /// write) runs concurrently with new writes.
+    ///
+    /// Returns false, without writing anything or calling `on_cut`, if another snapshot of this
+    /// tree is already running.
+    pub fn snapshot<F: FnOnce()>(
+        &self,
+        tree: &BfTree,
+        snapshot_file_path: impl AsRef<Path>,
+        on_cut: F,
+    ) -> bool {
+        let mut on_cut = Some(on_cut);
         // Allowing only one active snapshot at a time.
         if self
             .snapshot_in_progress
@@ -1038,7 +1054,7 @@ impl CPRSnapShotMgr {
             .is_err()
         {
             println!("Another snapshot is in progress, skipping this snapshot request.");
-            return;
+            return false;
         }
 
         // Never truncate the previous checkpoint before its replacement is complete.
@@ -1121,6 +1137,9 @@ impl CPRSnapShotMgr {
                         current_global_phase_id = self.get_global_phase_id();
                         assert_eq!(current_global_phase_id, PhaseId::InProgress);
                         assert_eq!(snapshot_version + 1, self.get_global_version());
+                        if let Some(f) = on_cut.take() {
+                            f();
+                        }
                     }
                     PhaseId::InProgress => {
                         current_global_state = self.advance_global_state();
@@ -1179,6 +1198,7 @@ impl CPRSnapShotMgr {
             .snapshot_in_progress
             .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok());
+        true
     }
 
     /// Recover a Bf-tree from an existing snapshot file at recovery_snapshot_file_path.
@@ -1642,12 +1662,30 @@ impl BfTree {
 
     /// Take a new CPR snapshot
     pub fn cpr_snapshot(&self, snapshot_file_path: impl AsRef<Path>) {
+        self.cpr_snapshot_with_cut(snapshot_file_path, || {});
+    }
+
+    /// Take a new CPR snapshot and call `on_cut` at the snapshot's cut point.
+    ///
+    /// The snapshot holds every operation that completed before the cut and none that started
+    /// after it. To snapshot an exact state while writes continue: stop the writers, call this
+    /// (on its own thread), and resume the writers from `on_cut`. The pause lasts only until the
+    /// cut (a phase transition, normally well under a second); the sweep and the file write then
+    /// run concurrently with reads and writes. Reads may run throughout.
+    ///
+    /// Returns false, without writing anything or calling `on_cut`, if another snapshot of this
+    /// tree is already running.
+    pub fn cpr_snapshot_with_cut<F: FnOnce()>(
+        &self,
+        snapshot_file_path: impl AsRef<Path>,
+        on_cut: F,
+    ) -> bool {
         if !self.config.use_snapshot {
             panic!("Snapshots are not enabled in the configuration");
         }
 
         let snpshot_mgr = self.snapshot_mgr.clone().unwrap();
-        snpshot_mgr.snapshot(self, snapshot_file_path);
+        snpshot_mgr.snapshot(self, snapshot_file_path, on_cut)
     }
 
     /// Recover a BfTree from a CPR snapshot
@@ -2836,6 +2874,153 @@ mod tests {
 
         std::fs::remove_file(tmp_file_path).unwrap();
         std::fs::remove_file(tmp_snapshot_file_path).unwrap();
+    }
+
+    /// Readers (with 100% read promotion) and writers run against a disk tree with a tiny buffer
+    /// pool while snapshots are taken. Before each snapshot the writers are paused; they resume
+    /// from the cut callback, so they keep writing while the sweep and the file write run. Each
+    /// snapshot must load and must hold exactly the records written before the pause: no fewer
+    /// (lost writes) and no more (writes from after the cut).
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn cpr_snapshot_with_cut_exact_under_reads_and_writes() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let record_size: usize = 64;
+        let num_writers: usize = 4;
+        let num_readers: usize = 4;
+        let preload: usize = 2000;
+        let snapshots: usize = 5;
+        let file_path = std::path::PathBuf::from_str("target/test_cut.bftree").unwrap();
+        let snap_paths: Vec<std::path::PathBuf> = (0..snapshots)
+            .map(|i| std::path::PathBuf::from(format!("target/test_cut_snapshot_{i}.bftree")))
+            .collect();
+        let _ = std::fs::remove_file(&file_path);
+        for p in &snap_paths {
+            let _ = std::fs::remove_file(p);
+        }
+
+        let mut config = Config::new(&file_path, 128 * 1024);
+        config.storage_backend(crate::StorageBackend::Std);
+        config.cb_min_record_size = record_size + 2 * std::mem::size_of::<usize>();
+        config.cb_max_record_size = 2408;
+        config.leaf_page_size = 8192;
+        config.max_fence_len = record_size + 2 * std::mem::size_of::<usize>();
+        config.use_snapshot(true);
+        let tree = Arc::new(BfTree::with_config(config, None).unwrap());
+        tree.update_read_promotion_rate(100);
+
+        let key_of = move |w: usize, r: usize| -> Vec<u8> {
+            let words = (record_size / 2 + std::mem::size_of::<usize>()) / std::mem::size_of::<usize>();
+            let mut k = vec![r; words];
+            k[0] = w;
+            bytemuck::cast_slice::<usize, u8>(&k).to_vec()
+        };
+
+        // Preload so readers have something to read from the start.
+        for w in 0..num_writers {
+            for r in 0..preload {
+                let k = key_of(w, r);
+                assert!(matches!(tree.insert(&k, &k), crate::LeafInsertResult::Success));
+            }
+        }
+
+        let finish = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let written: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..num_writers).map(|_| AtomicUsize::new(preload)).collect());
+
+        let mut handles = Vec::new();
+        for w in 0..num_writers {
+            let (tree, finish, paused, inflight, written) = (
+                tree.clone(),
+                finish.clone(),
+                paused.clone(),
+                inflight.clone(),
+                written.clone(),
+            );
+            handles.push(std::thread::spawn(move || {
+                while !finish.load(SeqCst) {
+                    inflight.fetch_add(1, SeqCst);
+                    if paused.load(SeqCst) {
+                        inflight.fetch_sub(1, SeqCst);
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let r = written[w].load(SeqCst);
+                    let k = key_of(w, r);
+                    assert!(matches!(tree.insert(&k, &k), crate::LeafInsertResult::Success));
+                    written[w].store(r + 1, SeqCst);
+                    inflight.fetch_sub(1, SeqCst);
+                }
+            }));
+        }
+        for t in 0..num_readers {
+            let (tree, finish, written) = (tree.clone(), finish.clone(), written.clone());
+            handles.push(std::thread::spawn(move || {
+                let mut out = vec![0u8; 4096];
+                let mut i = t;
+                while !finish.load(SeqCst) {
+                    let w = i % num_writers;
+                    let r = (i * 7919) % written[w].load(SeqCst).max(1);
+                    let k = key_of(w, r);
+                    match tree.read(&k, &mut out) {
+                        LeafReadResult::Found(n) => assert_eq!(&out[..n as usize], &k[..]),
+                        other => panic!("reader: record ({w},{r}) not readable: {other:?}"),
+                    }
+                    i += 1;
+                }
+            }));
+        }
+
+        let mut cuts: Vec<Vec<usize>> = Vec::new();
+        for p in &snap_paths {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            paused.store(true, SeqCst);
+            while inflight.load(SeqCst) != 0 {
+                std::thread::yield_now();
+            }
+            let cut: Vec<usize> = written.iter().map(|c| c.load(SeqCst)).collect();
+            let resumed = paused.clone();
+            assert!(tree.cpr_snapshot_with_cut(p, move || resumed.store(false, SeqCst)));
+            assert!(!paused.load(SeqCst), "on_cut was not called");
+            cuts.push(cut);
+        }
+        finish.store(true, SeqCst);
+        for h in handles {
+            h.join().unwrap();
+        }
+        let after: Vec<usize> = written.iter().map(|c| c.load(SeqCst)).collect();
+
+        let mut out = vec![0u8; 4096];
+        for (p, cut) in snap_paths.iter().zip(&cuts) {
+            let restored = BfTree::new_from_cpr_snapshot(p, false, None, None, None)
+                .expect("snapshot taken under reads and writes must load");
+            for w in 0..num_writers {
+                for r in 0..cut[w] {
+                    let k = key_of(w, r);
+                    match restored.read(&k, &mut out) {
+                        LeafReadResult::Found(n) => assert_eq!(&out[..n as usize], &k[..]),
+                        other => panic!("{}: record ({w},{r}) before the cut missing: {other:?}", p.display()),
+                    }
+                }
+                for r in cut[w]..after[w] {
+                    let k = key_of(w, r);
+                    assert!(
+                        !matches!(restored.read(&k, &mut out), LeafReadResult::Found(_)),
+                        "{}: record ({w},{r}) written after the cut ({}) is in the snapshot",
+                        p.display(),
+                        cut[w]
+                    );
+                }
+            }
+            assert!(after.iter().zip(cut).any(|(a, c)| a > c), "no writes happened after the cut");
+        }
+        let _ = std::fs::remove_file(&file_path);
+        for p in &snap_paths {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     /// Testing snapshot for cache-only mode with std::thread
